@@ -7,7 +7,7 @@ from cellmap_analyze.util.dask_util import (
 from cellmap_analyze.util.grid_util import crop_to_roi, grid_of, intersection
 from cellmap_analyze.util.io_util import get_leaf_name_from_path, get_output_path_from_input_path
 from cellmap_analyze.cythonizing.process_arrays import initialize_contact_site_array
-from cellmap_analyze.cythonizing.bresenham3D import bresenham_3D_lines
+from cellmap_analyze.cythonizing.bresenham3D import bresenham_3D_lines_by_pair
 import logging
 from cellmap_analyze.process.connected_components import ConnectedComponents
 from scipy.spatial import KDTree
@@ -34,8 +34,32 @@ class ContactSites(ComputeConfigMixin):
         num_workers=10,
         roi=None,
         chunk_shape=None,
+        separate_by_pair=False,
+        strict_line_of_sight=False,
     ):
+        """
+        A contact site is every voxel on a straight line between a surface
+        voxel of organelle 1 and one of organelle 2 at most
+        ``contact_distance_nm`` apart, plus every voxel in both organelles.
+
+        ``strict_line_of_sight``: if True, a line is dropped when any voxel
+        between its two endpoints belongs to either organelle (any object of
+        either class). If False (the original behavior), only interior voxels
+        (all 6 neighbors in the same object) block a line, so lines can pass
+        through organelle parts thinner than 3 voxels and through the surface
+        layer at corners.
+
+        ``separate_by_pair``: if True, contact sites never join two different
+        (organelle 1 ID, organelle 2 ID) pairs. Each contact voxel belongs to
+        the pair of the shortest kept line through it (or, in an overlap, to
+        the two objects there), and connected components are taken per pair,
+        within and across blocks. If False (the original behavior), contacts
+        from different pairs that touch become one contact site. Object IDs
+        must be below 2**32.
+        """
         super().__init__(num_workers)
+        self.separate_by_pair = separate_by_pair
+        self.strict_line_of_sight = strict_line_of_sight
         self.organelle_1_vol = open_dataset(organelle_1_path)
         self.organelle_2_vol = open_dataset(organelle_2_path)
         # Both organelles are read onto one grid: the element-wise minimum voxel
@@ -91,6 +115,15 @@ class ContactSites(ComputeConfigMixin):
         self.contact_sites_blockwise_vol = create_multiscale_dataset(
             blockwise_path, dtype=np.uint64, grid=self.grid
         )
+        # each blockwise contact voxel's (organelle 1 ID, organelle 2 ID) pair key,
+        # so the merge across blocks only joins pieces of the same pair
+        self.pair_keys_blockwise_vol = None
+        if self.separate_by_pair:
+            self.pair_keys_blockwise_vol = create_multiscale_dataset(
+                get_output_path_from_input_path(output_path, "_blockwise_pair_keys"),
+                dtype=np.uint64,
+                grid=self.grid,
+            )
 
     @staticmethod
     def get_ndarray_contact_sites(
@@ -101,7 +134,20 @@ class ContactSites(ComputeConfigMixin):
         zero_pad=False,
         voxel_size=None,
         contact_distance_nm=None,
+        separate_by_pair=False,
     ):
+        """Contact sites between two label arrays on the same grid.
+
+        ``mask_out_surface_voxels`` is ``strict_line_of_sight`` (see
+        ``ContactSites``): every organelle voxel, not only interior ones,
+        blocks the voxels between a line's endpoints.
+
+        Returns the contact sites, labeled by connected component (26-connected).
+        With ``separate_by_pair``, components are taken per pair and this
+        returns ``(contact_sites, pair_keys)``, where ``pair_keys`` holds each
+        contact voxel's ``organelle_1 ID << 32 | organelle_2 ID``: the pair of
+        the shortest kept line through it (the smaller key on a tie).
+        """
         if zero_pad:
             organelle_1 = np.pad(organelle_1, 1)
             organelle_2 = np.pad(organelle_2, 1)
@@ -109,64 +155,98 @@ class ContactSites(ComputeConfigMixin):
         surface_voxels_1 = np.zeros_like(organelle_1, np.uint8)
         surface_voxels_2 = np.zeros_like(organelle_2, np.uint8)
         mask = np.zeros_like(organelle_1, np.uint8)
-        current_pair_contact_sites = np.zeros_like(organelle_1, np.uint8)
+        overlap = np.zeros_like(organelle_1, np.uint8)
         initialize_contact_site_array(
             organelle_1,
             organelle_2,
             surface_voxels_1,
             surface_voxels_2,
             mask,
-            current_pair_contact_sites,
+            overlap,
             mask_out_surface_voxels,
         )
 
-        del organelle_1, organelle_2
-        # # get all voxel pairs that are within the contact distance
         object_1_surface_voxel_coordinates = np.argwhere(surface_voxels_1)
         object_2_surface_voxel_coordinates = np.argwhere(surface_voxels_2)
         del surface_voxels_1, surface_voxels_2
 
-        # For anisotropic data, scale coordinates to physical space
-        if voxel_size is not None and contact_distance_nm is not None:
-            # Scale voxel coordinates by voxel size to get physical coordinates
-            object_1_physical = object_1_surface_voxel_coordinates * voxel_size
-            object_2_physical = object_2_surface_voxel_coordinates * voxel_size
-            # Create KD-trees in physical space
-            tree1 = KDTree(object_1_physical)
-            tree2 = KDTree(object_2_physical)
-            # Find pairs within physical distance threshold
-            contact_voxels_list_of_lists = tree1.query_ball_tree(
-                tree2, contact_distance_nm
-            )
+        # contact voxels, each holding its pair key (or 1 when not separating
+        # by pair); the overlap voxels are contact voxels from the start
+        contact_pair_keys = np.zeros(organelle_1.shape, np.uint64)
+        overlap_voxels = overlap.astype(bool)
+        if separate_by_pair:
+            max_id = max(int(organelle_1.max()), int(organelle_2.max()))
+            if max_id >= 2**32:
+                raise ValueError(
+                    f"separate_by_pair needs object IDs below 2**32, got {max_id}"
+                )
+            labels_1 = organelle_1[tuple(object_1_surface_voxel_coordinates.T)].astype(np.uint64)
+            labels_2 = organelle_2[tuple(object_2_surface_voxel_coordinates.T)].astype(np.uint64)
+            contact_pair_keys[overlap_voxels] = (
+                organelle_1[overlap_voxels].astype(np.uint64) << np.uint64(32)
+            ) | organelle_2[overlap_voxels].astype(np.uint64)
         else:
-            # Legacy behavior for isotropic data or when voxel_size not provided
-            tree1 = KDTree(object_1_surface_voxel_coordinates)
-            tree2 = KDTree(object_2_surface_voxel_coordinates)
-            # Find all pairs of points from both organelles within the threshold distance
-            contact_voxels_list_of_lists = tree1.query_ball_tree(
-                tree2, contact_distance_voxels
-            )
+            contact_pair_keys[overlap_voxels] = 1
+        del organelle_1, organelle_2, overlap_voxels
 
-        found_contact_voxels = bresenham_3D_lines(
-            contact_voxels_list_of_lists,
-            object_1_surface_voxel_coordinates,
-            object_2_surface_voxel_coordinates,
-            current_pair_contact_sites,
-            2 * np.ceil(contact_distance_voxels),
-            mask,
-        )
-
-        if found_contact_voxels:
-            # need connectivity of 3 due to bresenham allowing diagonals
-            current_pair_contact_sites = cc3d.connected_components(
-                current_pair_contact_sites,
-                connectivity=26,
-                binary_image=True,
+        if len(object_1_surface_voxel_coordinates) and len(object_2_surface_voxel_coordinates):
+            if voxel_size is not None and contact_distance_nm is not None:
+                # anisotropic data: pair up surface voxels in physical space
+                points_1 = object_1_surface_voxel_coordinates * np.asarray(voxel_size)
+                points_2 = object_2_surface_voxel_coordinates * np.asarray(voxel_size)
+                radius = contact_distance_nm
+            else:
+                points_1 = object_1_surface_voxel_coordinates
+                points_2 = object_2_surface_voxel_coordinates
+                radius = contact_distance_voxels
+            # every surface voxel pair within the contact distance
+            pairs = KDTree(points_1).sparse_distance_matrix(
+                KDTree(points_2), radius, output_type="ndarray"
             )
+            pair_index_1 = pairs["i"].astype(np.int64)
+            pair_index_2 = pairs["j"].astype(np.int64)
+            del pairs
+            if separate_by_pair:
+                pair_keys = (labels_1[pair_index_1] << np.uint64(32)) | labels_2[pair_index_2]
+                line_voxel_size = (
+                    np.asarray(voxel_size, dtype=np.float64)
+                    if voxel_size is not None and contact_distance_nm is not None
+                    else np.ones(3)
+                )
+            else:
+                # every contact voxel is 1, so which line reaches it doesn't matter
+                pair_keys = np.ones(len(pair_index_1), np.uint64)
+                line_voxel_size = np.ones(3)
+            # each voxel's shortest kept line so far; overlap voxels keep their pair
+            contact_distance_squared = np.zeros(contact_pair_keys.shape, np.float64)
+            contact_distance_squared[overlap.astype(bool)] = -1
+            bresenham_3D_lines_by_pair(
+                object_1_surface_voxel_coordinates,
+                object_2_surface_voxel_coordinates,
+                pair_index_1,
+                pair_index_2,
+                pair_keys,
+                line_voxel_size,
+                mask,
+                overlap,
+                contact_pair_keys,
+                contact_distance_squared,
+            )
+            del contact_distance_squared
+
+        # 26-connected since Bresenham lines step diagonally
+        contact_sites = cc3d.connected_components(
+            contact_pair_keys,
+            connectivity=26,
+            binary_image=not separate_by_pair,
+        ).astype(np.uint64)
 
         if zero_pad:
-            return current_pair_contact_sites[1:-1, 1:-1, 1:-1].astype(np.uint64)
-        return current_pair_contact_sites.astype(np.uint64)
+            contact_sites = contact_sites[1:-1, 1:-1, 1:-1]
+            contact_pair_keys = contact_pair_keys[1:-1, 1:-1, 1:-1]
+        if separate_by_pair:
+            return contact_sites, contact_pair_keys
+        return contact_sites
 
     @staticmethod
     def calculate_block_contact_sites(
@@ -178,17 +258,24 @@ class ContactSites(ComputeConfigMixin):
         contact_distance_voxels,
         padding_voxels,
         contact_distance_nm,
+        pair_keys_blockwise_vol=None,
+        strict_line_of_sight=False,
     ):
+        separate_by_pair = pair_keys_blockwise_vol is not None
         block = create_block_from_index(grid, block_index, padding=padding_voxels)
         organelle_1 = organelle_1_vol.read_onto(grid, block.read_begin, block.read_end)
         if not np.any(organelle_1):
             # if organelle_1 is empty, we can skip this block
             contact_sites_blockwise_vol.write_index(block.begin, block.end, 0)
+            if separate_by_pair:
+                pair_keys_blockwise_vol.write_index(block.begin, block.end, 0)
             return
         organelle_2 = organelle_2_vol.read_onto(grid, block.read_begin, block.read_end)
         if not np.any(organelle_2):
             # if organelle_2 is empty, we can skip this block
             contact_sites_blockwise_vol.write_index(block.begin, block.end, 0)
+            if separate_by_pair:
+                pair_keys_blockwise_vol.write_index(block.begin, block.end, 0)
             return
         # the full block shape, so the smaller blocks at the far ends get their own ids too
         global_id_offset = block.id * np.prod(grid.chunks, dtype=np.uint64)
@@ -196,13 +283,25 @@ class ContactSites(ComputeConfigMixin):
             organelle_1,
             organelle_2,
             contact_distance_voxels,
+            mask_out_surface_voxels=strict_line_of_sight,
             voxel_size=grid.voxel_size,
             contact_distance_nm=contact_distance_nm,
+            separate_by_pair=separate_by_pair,
         )
+        if separate_by_pair:
+            pair_keys = np.ascontiguousarray(contact_sites[1][block.inner])
+            pair_keys_blockwise_vol.write_index(block.begin, block.end, pair_keys)
+            # label inside the block only: near the edge of the padding, lines
+            # whose far endpoint is outside the read are missing, so a padding
+            # voxel can get another pair's key and join two pieces of the same
+            # pair that don't touch. The merge across blocks connects blocks.
+            contact_sites = cc3d.connected_components(
+                pair_keys, connectivity=26, binary_image=False
+            ).astype(np.uint64)
+        else:
+            contact_sites = contact_sites[block.inner]
         contact_sites[contact_sites > 0] += global_id_offset
-        contact_sites_blockwise_vol.write_index(
-            block.begin, block.end, contact_sites[block.inner]
-        )
+        contact_sites_blockwise_vol.write_index(block.begin, block.end, contact_sites)
 
     def calculate_contact_sites_blockwise(self):
         num_blocks = dask_util.get_num_blocks(self.grid)
@@ -220,6 +319,8 @@ class ContactSites(ComputeConfigMixin):
             self.contact_distance_voxels,
             self.padding_voxels,
             self.contact_distance_nm,
+            self.pair_keys_blockwise_vol,
+            self.strict_line_of_sight,
         )
 
     def get_contact_sites(self):
@@ -233,5 +334,15 @@ class ContactSites(ComputeConfigMixin):
             minimum_volume_nm_3=self.minimum_volume_nm_3,
             connectivity=3,
             delete_tmp=True,
+            # pieces in neighboring blocks only join when their pair keys match
+            object_labels_path=(
+                self.pair_keys_blockwise_vol.level_path
+                if self.separate_by_pair
+                else None
+            ),
         )
         cc.merge_connected_components_across_blocks()
+        if self.separate_by_pair:
+            dask_util.delete_tmp_dir_blockwise(
+                self.pair_keys_blockwise_vol, self.num_workers, self.compute_args
+            )
