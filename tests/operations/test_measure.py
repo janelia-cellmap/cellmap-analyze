@@ -1,3 +1,4 @@
+import json
 import pytest
 from cellmap_analyze.analyze.measure import Measure
 from cellmap_analyze.util.information_holders import ObjectInformation
@@ -370,3 +371,29 @@ def test_measure_raw_finer_than_segmentation_is_block_averaged(tmp_path, voxel_s
     assert m.measurements[1].mean_intensity == pytest.approx(15)
     # every segmentation voxel holds the same block mean
     assert m.measurements[1].std_intensity == pytest.approx(0)
+
+
+def test_writeout_contacting_columns_parse_as_json(shared_tmpdir, tmp_zarr):
+    """Contacting ID/area cells are plain JSON lists: integer IDs, sorted."""
+    m = Measure(
+        input_path=f"{tmp_zarr}/contact_sites_distance_8nm/s0",
+        output_path=f"{shared_tmpdir}/test_contact_csvs",
+        organelle_1_path=f"{tmp_zarr}/segmentation_1/s0",
+        organelle_2_path=f"{tmp_zarr}/segmentation_2/s0",
+        num_workers=1,
+    )
+    m.get_measurements()
+    df = pd.read_csv(f"{shared_tmpdir}/test_contact_csvs/contact_sites_distance_8nm.csv")
+    assert len(df) == len(m.measurements) > 0
+    for _, row in df.iterrows():
+        oi = m.measurements[row["Object ID"]]
+        for name, coi in (
+            ("segmentation_1", oi.contacting_organelle_information_1),
+            ("segmentation_2", oi.contacting_organelle_information_2),
+        ):
+            ids = json.loads(row[f"Contacting {name} IDs"])
+            areas = json.loads(row[f"Contacting {name} Surface Area (nm^2)"])
+            assert ids == sorted(ids) and all(type(i) is int for i in ids)
+            assert dict(zip(ids, areas)) == pytest.approx(
+                {int(k): float(v) for k, v in coi.id_to_surface_area_dict.items()}
+            )

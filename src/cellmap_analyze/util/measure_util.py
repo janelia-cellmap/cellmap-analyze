@@ -218,21 +218,22 @@ def get_contacting_organelle_information(
 
     # limit looking to only where contact sites overlap with objects
     mask = np.logical_and(contact_sites > 0, contacting_organelle > 0)
-    contact_sites = contact_sites[mask].ravel()
-    contacting_organelle = contacting_organelle[mask].ravel()
-
-    surface_areas = surface_areas[mask].ravel()
-    groups, counts = np.unique(
-        np.array([contact_sites, contacting_organelle, surface_areas]),
-        axis=1,
-        return_counts=True,
+    # IDs stay integers (stacking them with the float areas would turn them
+    # into float64, which is lossy above 2**53 and prints as np.float64(...))
+    id_pairs = np.stack(
+        [
+            contact_sites[mask].astype(np.uint64),
+            contacting_organelle[mask].astype(np.uint64),
+        ]
     )
-    contact_site_ids = groups[0]
-    contacting_ids = groups[1]
-    surface_areas = groups[2] * counts
+    surface_areas = surface_areas[mask]
+    id_pairs, inverse = np.unique(id_pairs, axis=1, return_inverse=True)
+    pair_surface_areas = np.bincount(
+        inverse.ravel(), weights=surface_areas, minlength=id_pairs.shape[1]
+    )
     contact_site_to_contacting_information_dict = {}
     for contact_site_id, contacting_id, surface_area in zip(
-        contact_site_ids, contacting_ids, surface_areas
+        id_pairs[0].tolist(), id_pairs[1].tolist(), pair_surface_areas.tolist()
     ):
         coi = contact_site_to_contacting_information_dict.get(
             contact_site_id,
