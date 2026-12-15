@@ -14,7 +14,7 @@ A suite of Dask-powered tools for processing and analyzing terabyte-scale 3D seg
 | ------------------------ | ---------------------------- | ----------------------------------------------------------- |
 | **Connected Components** | `connected-components`       | Threshold predictions, apply masks, and extract connected components. Volume thresholds are in physical units (nm³). |
 | **Clean Components**     | `clean-connected-components` | Refine existing segmentations by removing small/large components. |
-| **Contact Sites**        | `contact-sites`              | Identify regions where two segmentations are within a configurable physical distance. Handles mismatched voxel sizes by resampling to a common resolution. |
+| **Contact Sites**        | `contact-sites`              | Identify regions where two segmentations are within a configurable physical distance. Handles mismatched voxel sizes by resampling to a common resolution. `separate_by_pair: true` keeps each contact site to one pair of objects; `strict_line_of_sight: true` stops contacts from being drawn through thin parts of either organelle. |
 | **Fill Holes**           | `fill-holes`              | Fill interior gaps in segmented volumes.                    |
 | **Filter IDs**           | `filter-ids`                 | Exclude unwanted segmentation IDs. Kept IDs are renumbered 1..N in the order given, unless `preserve_ids: true`. |
 | **Mutex Watershed**      | `mws`                        | Mutex watershed agglomeration from affinities.              |

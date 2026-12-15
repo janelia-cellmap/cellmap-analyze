@@ -452,3 +452,34 @@ def test_connected_components_roi(tmp_zarr, intensity_image, voxel_size):
     # the same objects, whatever their ids
     pairs = np.unique(np.stack([test_data.ravel(), ground_truth.ravel()]), axis=1)
     assert pairs.shape[1] == len(np.unique(test_data)) == len(np.unique(ground_truth))
+
+
+@pytest.mark.parametrize(
+    "voxels, connectivity",
+    [
+        # 10^3 blocks; blocks 1 and 2 on every axis are interior (not at the far end)
+        ([(19, 20, 15), (20, 19, 15)], 2),  # diagonal across a block edge
+        ([(19, 20, 15), (20, 19, 15)], 3),
+        ([(19, 20, 19), (20, 19, 20)], 3),  # diagonal across a block corner
+    ],
+)
+def test_diagonal_across_interior_block_edge(tmp_path, voxels, connectivity):
+    """Voxels touching only diagonally across a block edge or corner merge.
+
+    Each one is in the padding of the only block that reads both, so the
+    merge has to keep touching pairs from two different neighboring blocks.
+    """
+    image = np.zeros((40, 40, 40), dtype=np.uint8)
+    for voxel in voxels:
+        image[voxel] = 1
+    input_path = _write_channel(str(tmp_path / "test.zarr/image"), image)
+    output_path = str(tmp_path / "test.zarr/cc")
+    ConnectedComponents(
+        output_path=output_path,
+        input_path=input_path,
+        intensity_threshold_minimum=1,
+        connectivity=connectivity,
+        num_workers=1,
+    ).get_connected_components()
+    output = read_all(f"{output_path}/s0")
+    assert len(np.unique(output[output > 0])) == 1

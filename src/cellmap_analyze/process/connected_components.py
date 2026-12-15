@@ -539,8 +539,20 @@ class ConnectedComponents(ComputeConfigMixin):
             # most of the time it doesnt matter about the "original data region" since we
             # are using the same connectivity for blockwise and this. however if we generated blockwise
             # independently and want to ensure that is consistent, then we need this
-            original_data_region_mask = np.zeros_like(data, dtype=np.bool)
-            original_data_region_mask[block.inner] = True
+            # which block each voxel of the read belongs to: this one (0) or one
+            # of the neighbors whose last layer the padding holds (a code per
+            # side per axis). Touching pairs within one block are skipped, that
+            # block's own labels decide them. Pairs from two different neighbors
+            # meet diagonally across this block's edge or corner, and no other
+            # block reads both, so they're kept here.
+            original_data_region_mask = np.zeros(data.shape, dtype=np.uint8)
+            for axis, inner in enumerate(block.inner):
+                region = np.zeros(data.shape[axis], dtype=np.uint8)
+                region[: inner.start] = 1
+                region[inner.stop :] = 2
+                shape = [1] * data.ndim
+                shape[axis] = -1
+                original_data_region_mask += region.reshape(shape) * np.uint8(3**axis)
 
             touching_ids = get_touching_ids(
                 data,

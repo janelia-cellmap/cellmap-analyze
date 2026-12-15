@@ -292,18 +292,19 @@ class Measure(ComputeConfigMixin):
             if self.has_raw_intensity:
                 row += [oi.mean_intensity, oi.std_intensity]
             if self.contact_sites:
-                id_to_surface_area_dict_1 = (
-                    oi.contacting_organelle_information_1.id_to_surface_area_dict
-                )
-                id_to_surface_area_dict_2 = (
-                    oi.contacting_organelle_information_2.id_to_surface_area_dict
-                )
-                row += [
-                    list(id_to_surface_area_dict_1.keys()),
-                    list(id_to_surface_area_dict_1.values()),
-                    list(id_to_surface_area_dict_2.keys()),
-                    list(id_to_surface_area_dict_2.values()),
-                ]
+                # plain lists sorted by ID, e.g. "[1, 2]" and "[26624.0, 512.0]",
+                # so the cells parse as JSON (json.loads) in any language
+                for coi in (
+                    oi.contacting_organelle_information_1,
+                    oi.contacting_organelle_information_2,
+                ):
+                    ids_and_areas = sorted(
+                        (int(k), float(v)) for k, v in coi.id_to_surface_area_dict.items()
+                    )
+                    row += [
+                        [contacting_id for contacting_id, _ in ids_and_areas],
+                        [surface_area for _, surface_area in ids_and_areas],
+                    ]
             df.loc[i] = row
 
         # ensure Object ID is written as an int
